@@ -265,12 +265,7 @@ async fn handle_web_request(
                 .unwrap())
         }
         ("/visit", false) if settings.visits.enabled => {
-            let ip = settings
-                .network
-                .remote_ip_header
-                .as_ref()
-                .and_then(|x| get_header_string(x, request.headers()))
-                .unwrap_or_else(|| remote_addr.ip().to_string());
+            let ip = visit_ip(&settings, request.headers(), &remote_addr);
             Ok(
                 visit::handle_request(request.uri().query(), &ip, &repo, &settings, &broadcast)
                     .await,
@@ -680,6 +675,35 @@ fn get_header_string(header: &str, headers: &HeaderMap) -> Option<String> {
     headers
         .get(header)
         .and_then(|x| x.to_str().ok().map(std::string::ToString::to_string))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn visit_ip(settings: &Settings, headers: &HeaderMap, remote_addr: &SocketAddr) -> String {
+    let forwarded = settings
+        .visits
+        .forward_token
+        .as_ref()
+        .filter(|token| !token.is_empty())
+        .and_then(|token| {
+            let sent = get_header_string("x-visit-token", headers)?;
+            if constant_time_eq(token.as_bytes(), sent.as_bytes()) {
+                get_header_string("x-visit-ip", headers)
+            } else {
+                None
+            }
+        });
+    forwarded
+        .or_else(|| {
+            settings
+                .network
+                .remote_ip_header
+                .as_ref()
+                .and_then(|x| get_header_string(x, headers))
+        })
+        .unwrap_or_else(|| remote_addr.ip().to_string())
 }
 
 // return on a control-c or internally requested shutdown signal
@@ -1642,5 +1666,72 @@ mod tests {
             &conn,
             &visits_settings()
         ));
+    }
+
+    fn forwarding_headers(token: Option<&str>, ip: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "198.51.100.1".parse().unwrap());
+        if let Some(token) = token {
+            headers.insert("x-visit-token", token.parse().unwrap());
+        }
+        if let Some(ip) = ip {
+            headers.insert("x-visit-ip", ip.parse().unwrap());
+        }
+        headers
+    }
+
+    fn forwarding_settings(token: Option<&str>) -> Settings {
+        let mut settings = visits_settings();
+        settings.network.remote_ip_header = Some("cf-connecting-ip".into());
+        settings.visits.forward_token = token.map(str::to_owned);
+        settings
+    }
+
+    fn remote_addr() -> SocketAddr {
+        "127.0.0.1:9".parse().unwrap()
+    }
+
+    #[test]
+    fn visit_ip_uses_forwarded_ip_with_valid_token() {
+        let headers = forwarding_headers(Some("tok"), Some("203.0.113.9"));
+        assert_eq!(
+            visit_ip(&forwarding_settings(Some("tok")), &headers, &remote_addr()),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn visit_ip_ignores_forwarded_ip_with_wrong_token() {
+        let headers = forwarding_headers(Some("errado"), Some("203.0.113.9"));
+        assert_eq!(
+            visit_ip(&forwarding_settings(Some("tok")), &headers, &remote_addr()),
+            "198.51.100.1"
+        );
+    }
+
+    #[test]
+    fn visit_ip_ignores_forwarded_ip_without_token_config() {
+        let headers = forwarding_headers(Some("tok"), Some("203.0.113.9"));
+        assert_eq!(
+            visit_ip(&forwarding_settings(None), &headers, &remote_addr()),
+            "198.51.100.1"
+        );
+    }
+
+    #[test]
+    fn visit_ip_ignores_forwarded_ip_with_empty_token_config() {
+        let headers = forwarding_headers(Some(""), Some("203.0.113.9"));
+        assert_eq!(
+            visit_ip(&forwarding_settings(Some("")), &headers, &remote_addr()),
+            "198.51.100.1"
+        );
+    }
+
+    #[test]
+    fn visit_ip_falls_back_to_remote_addr() {
+        assert_eq!(
+            visit_ip(&visits_settings(), &HeaderMap::new(), &remote_addr()),
+            "127.0.0.1"
+        );
     }
 }

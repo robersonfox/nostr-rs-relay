@@ -108,6 +108,7 @@ pub struct PayToRelay {
 pub struct Visits {
     pub enabled: bool,
     pub secret_key: Option<String>,
+    pub forward_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,6 +368,7 @@ impl Default for Settings {
             visits: Visits {
                 enabled: false,
                 secret_key: None,
+                forward_token: None,
             },
             verified_users: VerifiedUsers {
                 mode: VerifiedUsersMode::Disabled,

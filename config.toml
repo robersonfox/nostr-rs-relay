@@ -260,3 +260,7 @@ limit_scrapers = false
 
 # Secret key (hex or nsec) used to sign the statistics events
 #secret_key = "<nostr nsec>"
+
+# Token that lets a trusted proxy forward the visitor IP in the `x-visit-ip`
+# header, authenticated by the `x-visit-token` header
+#forward_token = ""
