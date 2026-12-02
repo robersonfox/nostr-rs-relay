@@ -109,6 +109,7 @@ pub struct Visits {
     pub enabled: bool,
     pub secret_key: Option<String>,
     pub forward_token: Option<String>,
+    pub dedupe_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +370,7 @@ impl Default for Settings {
                 enabled: false,
                 secret_key: None,
                 forward_token: None,
+                dedupe_seconds: 60,
             },
             verified_users: VerifiedUsers {
                 mode: VerifiedUsersMode::Disabled,

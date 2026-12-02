@@ -87,14 +87,16 @@ pub trait NostrRepo: Send + Sync {
     /// invoice must be unpaid and not expired
     async fn get_unpaid_invoice(&self, pubkey: &Keys) -> Result<Option<InvoiceInfo>>;
 
-    /// Register a visit to `target` during `hour`, returning whether it was counted.
-    /// A visit is not counted if the pubkey or the IP was already seen for the target in the hour.
+    /// Register a visit to `target` at `now`, returning whether it was counted.
+    /// A visit is not counted if the pubkey or the IP was counted for the target
+    /// less than `window_seconds` ago.
     async fn record_visit(
         &self,
         target: &str,
         pubkey: Option<&str>,
         ip: &str,
-        hour: u64,
+        now: u64,
+        window_seconds: u64,
     ) -> Result<bool>;
 
     /// Visits per hour of the day starting at `day_start`, and the all-time total

@@ -422,6 +422,7 @@ pub async fn db_writer(
                         &target,
                         Some(&event.pubkey),
                         &subm_event.source_ip,
+                        settings.visits.dedupe_seconds,
                     )
                     .await
                     {

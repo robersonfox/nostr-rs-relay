@@ -264,3 +264,7 @@ limit_scrapers = false
 # Token that lets a trusted proxy forward the visitor IP in the `x-visit-ip`
 # header, authenticated by the `x-visit-token` header
 #forward_token = ""
+
+# Seconds during which a repeated visit to the same target from the same IP
+# (or the same pubkey) is not counted again
+#dedupe_seconds = 60

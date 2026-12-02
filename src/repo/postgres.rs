@@ -689,7 +689,8 @@ ON CONFLICT (id) DO NOTHING"#,
         _target: &str,
         _pubkey: Option<&str>,
         _ip: &str,
-        _hour: u64,
+        _now: u64,
+        _window_seconds: u64,
     ) -> Result<bool> {
         Err(error::Error::CustomError(
             "visit counter is not supported on postgres".to_owned(),

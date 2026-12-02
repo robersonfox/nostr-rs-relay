@@ -252,19 +252,35 @@ impl SqliteRepo {
         target: &str,
         pubkey: Option<&str>,
         ip: &str,
-        hour: u64,
+        now: u64,
+        window_seconds: u64,
     ) -> Result<bool> {
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM visit_seen WHERE hour < ?1;", params![hour])?;
-        let insert_seen =
-            "INSERT OR IGNORE INTO visit_seen (target, hour, who) VALUES (?1, ?2, ?3);";
-        let mut counted = tx.execute(insert_seen, params![target, hour, format!("ip:{ip}")])? == 1;
+        tx.execute(
+            "DELETE FROM visit_seen WHERE hour <= ?1;",
+            params![now.saturating_sub(window_seconds)],
+        )?;
+        let mut whos = vec![format!("ip:{ip}")];
         if let Some(pubkey) = pubkey {
-            let new_pubkey =
-                tx.execute(insert_seen, params![target, hour, format!("pk:{pubkey}")])? == 1;
-            counted = counted && new_pubkey;
+            whos.push(format!("pk:{pubkey}"));
+        }
+        let mut counted = true;
+        for who in &whos {
+            let seen: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM visit_seen WHERE target = ?1 AND who = ?2);",
+                params![target, who],
+                |row| row.get(0),
+            )?;
+            counted = counted && !seen;
         }
         if counted {
+            for who in &whos {
+                tx.execute(
+                    "INSERT INTO visit_seen (target, hour, who) VALUES (?1, ?2, ?3);",
+                    params![target, now, who],
+                )?;
+            }
+            let hour = now - now % 3600;
             tx.execute(
                 "INSERT INTO visit_hourly (target, hour, count) VALUES (?1, ?2, 1) ON CONFLICT(target, hour) DO UPDATE SET count = count + 1;",
                 params![target, hour],
@@ -917,7 +933,8 @@ impl NostrRepo for SqliteRepo {
         target: &str,
         pubkey: Option<&str>,
         ip: &str,
-        hour: u64,
+        now: u64,
+        window_seconds: u64,
     ) -> Result<bool> {
         let _write_guard = self.write_in_progress.lock().await;
         let pool = self.write_pool.clone();
@@ -926,7 +943,7 @@ impl NostrRepo for SqliteRepo {
         let ip = ip.to_owned();
         task::spawn_blocking(move || {
             let mut conn = pool.get()?;
-            SqliteRepo::persist_visit(&mut conn, &target, pubkey.as_deref(), &ip, hour)
+            SqliteRepo::persist_visit(&mut conn, &target, pubkey.as_deref(), &ip, now, window_seconds)
         })
         .await?
     }

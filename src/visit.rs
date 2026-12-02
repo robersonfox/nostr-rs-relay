@@ -95,6 +95,7 @@ pub async fn count_visit(
     target: &str,
     visitor: Option<&str>,
     ip: &str,
+    window_seconds: u64,
 ) -> Result<bool> {
     let author = match target_author(target) {
         Some(author) => author,
@@ -105,7 +106,10 @@ pub async fn count_visit(
     }
     let now = unix_time();
     let hour = now - now % HOUR_SECONDS;
-    if !repo.record_visit(target, visitor, ip, hour).await? {
+    if !repo
+        .record_visit(target, visitor, ip, now, window_seconds)
+        .await?
+    {
         return Ok(false);
     }
     let day_start = hour - hour % DAY_SECONDS;
@@ -171,7 +175,16 @@ pub async fn handle_request(
             .as_deref()
             .and_then(|k| Keys::from_sk_str(k).ok());
         if let Some(keys) = keys {
-            if let Err(e) = count_visit(repo, &keys, bcast_tx, &target, None, ip).await {
+            if let Err(e) = count_visit(
+                repo,
+                &keys,
+                bcast_tx,
+                &target,
+                None,
+                ip,
+                settings.visits.dedupe_seconds,
+            )
+            .await {
                 warn!("visit counting failed: {:?}", e);
             }
         }
@@ -197,6 +210,7 @@ mod tests {
     const VISITOR_SK: &str = "0000000000000000000000000000000000000000000000000000000000000004";
     const OTHER_VISITOR_SK: &str =
         "0000000000000000000000000000000000000000000000000000000000000005";
+    const WINDOW: u64 = 60;
     const DAY_START: u64 = 1_700_000_000 - 1_700_000_000 % DAY_SECONDS;
 
     fn pubkey(sk: &str) -> String {
@@ -225,33 +239,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_pubkey_in_same_hour_counts_once() {
+    async fn same_pubkey_within_window_counts_once() {
         let (repo, dir) = test_repo().await;
         let t = target();
         let pk = pubkey(VISITOR_SK);
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
             .await
             .unwrap());
         assert!(!repo
-            .record_visit(&t, Some(&pk), "10.0.0.2", DAY_START)
+            .record_visit(&t, Some(&pk), "10.0.0.2", DAY_START, WINDOW)
             .await
             .unwrap());
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
-    async fn same_ip_with_other_pubkey_does_not_count() {
+    async fn same_ip_with_other_pubkey_within_window_does_not_count() {
         let (repo, dir) = test_repo().await;
         let t = target();
         let pk = pubkey(VISITOR_SK);
         let other_pk = pubkey(OTHER_VISITOR_SK);
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
             .await
             .unwrap());
         assert!(!repo
-            .record_visit(&t, Some(&other_pk), "10.0.0.1", DAY_START)
+            .record_visit(&t, Some(&other_pk), "10.0.0.1", DAY_START, WINDOW)
             .await
             .unwrap());
         std::fs::remove_dir_all(dir).ok();
@@ -265,20 +279,43 @@ mod tests {
         let other_pk = pubkey(OTHER_VISITOR_SK);
         let next_hour = DAY_START + HOUR_SECONDS;
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
             .await
             .unwrap());
         assert!(repo
-            .record_visit(&t, Some(&other_pk), "10.0.0.2", DAY_START)
+            .record_visit(&t, Some(&other_pk), "10.0.0.2", DAY_START, WINDOW)
             .await
             .unwrap());
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", next_hour)
+            .record_visit(&t, Some(&pk), "10.0.0.1", next_hour, WINDOW)
             .await
             .unwrap());
         let (hourly, total) = repo.visit_stats(&t, DAY_START).await.unwrap();
         assert_eq!(hourly, vec![(DAY_START, 2), (next_hour, 1)]);
         assert_eq!(total, 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn same_ip_counts_again_after_window_in_same_hour() {
+        let (repo, dir) = test_repo().await;
+        let t = target();
+        let pk = pubkey(VISITOR_SK);
+        assert!(repo
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
+            .await
+            .unwrap());
+        assert!(!repo
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START + WINDOW - 1, WINDOW)
+            .await
+            .unwrap());
+        assert!(repo
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START + WINDOW, WINDOW)
+            .await
+            .unwrap());
+        let (hourly, total) = repo.visit_stats(&t, DAY_START).await.unwrap();
+        assert_eq!(hourly, vec![(DAY_START, 2)]);
+        assert_eq!(total, 2);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -290,7 +327,7 @@ mod tests {
         let t = target();
         let author = pubkey(AUTHOR_SK);
         assert!(
-            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&author), "10.0.0.1")
+            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&author), "10.0.0.1", WINDOW)
                 .await
                 .unwrap()
         );
@@ -307,7 +344,7 @@ mod tests {
         let t = target();
         let pk = pubkey(VISITOR_SK);
         assert!(
-            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1")
+            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", WINDOW)
                 .await
                 .unwrap()
         );
@@ -326,7 +363,7 @@ mod tests {
         assert_eq!(daily.tag_values_by_name("hour").len(), 1);
 
         assert!(
-            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1")
+            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", WINDOW)
                 .await
                 .unwrap()
         );
@@ -343,12 +380,12 @@ mod tests {
         let pk = pubkey(VISITOR_SK);
         let other_pk = pubkey(OTHER_VISITOR_SK);
         assert!(
-            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1")
+            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", WINDOW)
                 .await
                 .unwrap()
         );
         assert!(
-            count_visit(&repo, &keys, &bcast_tx, &t, Some(&other_pk), "10.0.0.2")
+            count_visit(&repo, &keys, &bcast_tx, &t, Some(&other_pk), "10.0.0.2", WINDOW)
                 .await
                 .unwrap()
         );
