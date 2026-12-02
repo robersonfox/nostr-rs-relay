@@ -284,8 +284,7 @@ impl SqliteRepo {
                 )?;
             }
             let hour = now - now % 3600;
-            let reserved = crate::visit::RESERVED_SOURCES;
-            let source = if reserved.contains(&source) {
+            let source = if crate::visit::is_reserved_source(source) {
                 source
             } else {
                 let known: bool = tx.query_row(
@@ -293,13 +292,14 @@ impl SqliteRepo {
                     params![target, source],
                     |row| row.get(0),
                 )?;
-                let reserved_list = reserved
+                let reserved_list = crate::visit::RESERVED_SOURCES
                     .iter()
                     .map(|name| format!("'{name}'"))
                     .collect::<Vec<_>>()
                     .join(",");
+                let prefix = crate::visit::RESERVED_SOURCE_PREFIX;
                 let distinct: u64 = tx.query_row(
-                    &format!("SELECT COUNT(DISTINCT source) FROM visit_hourly WHERE target = ?1 AND source NOT IN ({reserved_list});"),
+                    &format!("SELECT COUNT(DISTINCT source) FROM visit_hourly WHERE target = ?1 AND source NOT IN ({reserved_list}) AND source NOT LIKE '{prefix}%';"),
                     params![target],
                     |row| row.get(0),
                 )?;

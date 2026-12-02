@@ -20,7 +20,8 @@ use tracing::warn;
 pub const VISIT_KIND: u64 = 20918;
 pub const STATS_KIND: u64 = 30918;
 
-pub const RESERVED_SOURCES: [&str; 3] = ["web", "unknown", "other"];
+pub const RESERVED_SOURCES: [&str; 4] = ["web", "unknown", "other", "app"];
+pub const RESERVED_SOURCE_PREFIX: &str = "web-";
 const MAX_SOURCE_LENGTH: usize = 32;
 const MAX_USER_AGENT_LENGTH: usize = 256;
 
@@ -57,6 +58,10 @@ pub fn visit_target(event: &Event) -> Option<String> {
     } else {
         None
     }
+}
+
+pub fn is_reserved_source(name: &str) -> bool {
+    RESERVED_SOURCES.contains(&name) || name.starts_with(RESERVED_SOURCE_PREFIX)
 }
 
 /// Lowercase source name restricted to `[a-z0-9.-]` and 32 characters
@@ -118,7 +123,7 @@ pub fn event_source(
     let source = named
         .or_else(|| user_agent.and_then(user_agent_class).map(str::to_owned))
         .unwrap_or_else(|| "unknown".to_owned());
-    if RESERVED_SOURCES.contains(&source.as_str()) {
+    if is_reserved_source(&source) {
         "unknown".to_owned()
     } else {
         source
@@ -573,6 +578,8 @@ mod tests {
     fn event_source_never_returns_a_reserved_name_from_a_client() {
         assert_eq!(event_source(None, Some("web"), None), "unknown");
         assert_eq!(event_source(Some("https://other"), None, None), "unknown");
+        assert_eq!(event_source(None, Some("app"), None), "unknown");
+        assert_eq!(event_source(None, Some("web-chrome"), None), "unknown");
     }
 
     #[tokio::test]
@@ -598,6 +605,23 @@ mod tests {
         );
         assert_eq!(total, day);
         assert_eq!(repo.visit_stats(&t, DAY_START).await.unwrap().1, 5);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn web_prefixed_and_app_sources_do_not_count_towards_the_limit() {
+        let (repo, dir) = test_repo().await;
+        let t = target();
+        let sources = ["a", "web-chrome", "web-firefox", "app", "b"];
+        for (n, source) in sources.iter().enumerate() {
+            assert!(repo
+                .record_visit(&t, None, &format!("10.0.0.{n}"), DAY_START, WINDOW, source, 1)
+                .await
+                .unwrap());
+        }
+        let (day, _) = repo.visit_sources(&t, DAY_START).await.unwrap();
+        let names: Vec<_> = day.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["a", "app", "other", "web-chrome", "web-firefox"]);
         std::fs::remove_dir_all(dir).ok();
     }
 

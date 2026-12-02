@@ -270,6 +270,6 @@ limit_scrapers = false
 #dedupe_seconds = 60
 
 # Maximum number of distinct visit sources kept per target; visits from further
-# sources are counted as `other`. The sources `web`, `unknown` and `other` do
-# not count towards the limit
+# sources are counted as `other`. The sources `web`, `unknown`, `other`, `app`
+# and any starting with `web-` do not count towards the limit
 #max_sources = 20
