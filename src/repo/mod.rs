@@ -97,7 +97,16 @@ pub trait NostrRepo: Send + Sync {
         ip: &str,
         now: u64,
         window_seconds: u64,
+        source: &str,
+        max_sources: u64,
     ) -> Result<bool>;
+
+    /// Visits per source for the day starting at `day_start`, and for all time
+    async fn visit_sources(
+        &self,
+        target: &str,
+        day_start: u64,
+    ) -> Result<(Vec<(String, u64)>, Vec<(String, u64)>)>;
 
     /// Visits per hour of the day starting at `day_start`, and the all-time total
     async fn visit_stats(&self, target: &str, day_start: u64) -> Result<(Vec<(u64, u64)>, u64)>;

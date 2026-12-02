@@ -1,5 +1,5 @@
 //! Visit counting and statistics events
-use crate::config::Settings;
+use crate::config::{Settings, Visits};
 use crate::error::Result;
 use crate::event::Event;
 use crate::repo::NostrRepo;
@@ -19,6 +19,10 @@ use tracing::warn;
 
 pub const VISIT_KIND: u64 = 20918;
 pub const STATS_KIND: u64 = 30918;
+
+pub const RESERVED_SOURCES: [&str; 3] = ["web", "unknown", "other"];
+const MAX_SOURCE_LENGTH: usize = 32;
+const MAX_USER_AGENT_LENGTH: usize = 256;
 
 const HOUR_SECONDS: u64 = 3600;
 const DAY_SECONDS: u64 = 86400;
@@ -55,6 +59,72 @@ pub fn visit_target(event: &Event) -> Option<String> {
     }
 }
 
+/// Lowercase source name restricted to `[a-z0-9.-]` and 32 characters
+pub fn normalize_source(raw: &str) -> String {
+    let name: String = raw
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '.' || *c == '-')
+        .take(MAX_SOURCE_LENGTH)
+        .collect();
+    if name.is_empty() {
+        "unknown".to_owned()
+    } else {
+        name
+    }
+}
+
+fn origin_host(origin: &str) -> Option<String> {
+    let url = url::Url::parse(origin).ok()?;
+    match url.host()? {
+        url::Host::Domain(domain) if domain != "localhost" => Some(domain.to_owned()),
+        _ => None,
+    }
+}
+
+fn user_agent_class(user_agent: &str) -> Option<&'static str> {
+    let ua = user_agent
+        .chars()
+        .take(MAX_USER_AGENT_LENGTH)
+        .collect::<String>()
+        .to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| ua.contains(word));
+    if has(&["bot", "crawler", "monitor", "measure", "scout", "spider"]) {
+        Some("bot")
+    } else if has(&["okhttp", "dalvik"]) {
+        Some("android")
+    } else if has(&["go-http-client", "go-nostr", "fiatjaf.com/nostr"]) {
+        Some("go")
+    } else if has(&["node", "undici", "bun/", "deno"]) {
+        Some("node")
+    } else if ua.starts_with("mozilla/") {
+        Some("browser")
+    } else {
+        None
+    }
+}
+
+/// Source of a visit sent as an event: the `Origin` host, else the `client` tag,
+/// else the class of the `User-Agent`
+pub fn event_source(
+    origin: Option<&str>,
+    client: Option<&str>,
+    user_agent: Option<&str>,
+) -> String {
+    let named = origin
+        .and_then(origin_host)
+        .or_else(|| client.filter(|name| !name.is_empty()).map(str::to_owned))
+        .map(|name| normalize_source(&name));
+    let source = named
+        .or_else(|| user_agent.and_then(user_agent_class).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    if RESERVED_SOURCES.contains(&source.as_str()) {
+        "unknown".to_owned()
+    } else {
+        source
+    }
+}
+
 fn custom_tag(name: &str, values: &[&str]) -> Tag {
     Tag::Generic(
         TagKind::Custom(name.to_owned()),
@@ -88,6 +158,7 @@ fn sign_event(
 }
 
 /// Count a visit and, if it counted, publish the daily and total statistics
+#[allow(clippy::too_many_arguments)]
 pub async fn count_visit(
     repo: &Arc<dyn NostrRepo>,
     keys: &Keys,
@@ -95,7 +166,8 @@ pub async fn count_visit(
     target: &str,
     visitor: Option<&str>,
     ip: &str,
-    window_seconds: u64,
+    source: &str,
+    config: &Visits,
 ) -> Result<bool> {
     let author = match target_author(target) {
         Some(author) => author,
@@ -107,20 +179,30 @@ pub async fn count_visit(
     let now = unix_time();
     let hour = now - now % HOUR_SECONDS;
     if !repo
-        .record_visit(target, visitor, ip, now, window_seconds)
+        .record_visit(
+            target,
+            visitor,
+            ip,
+            now,
+            config.dedupe_seconds,
+            source,
+            config.max_sources,
+        )
         .await?
     {
         return Ok(false);
     }
     let day_start = hour - hour % DAY_SECONDS;
     let mut last_stats_at = LAST_STATS_AT.lock().await;
-    let (hourly, total) = repo.visit_stats(target, day_start).await?;
+    let (hourly, _) = repo.visit_stats(target, day_start).await?;
+    let (day_sources, total_sources) = repo.visit_sources(target, day_start).await?;
+    let total: u64 = total_sources.iter().map(|(_, count)| count).sum();
     let day = Utc
         .timestamp_opt(day_start as i64, 0)
         .unwrap()
         .format("%Y-%m-%d")
         .to_string();
-    let day_total: u64 = hourly.iter().map(|(_, count)| count).sum();
+    let day_total: u64 = day_sources.iter().map(|(_, count)| count).sum();
 
     let mut daily_tags = vec![
         custom_tag("d", &[&format!("{target}:{day}")]),
@@ -137,12 +219,18 @@ pub async fn count_visit(
             .to_string();
         daily_tags.push(custom_tag("hour", &[&hour_of_day, &count.to_string()]));
     }
-    let total_tags = vec![
+    for (name, count) in &day_sources {
+        daily_tags.push(custom_tag("src", &[name, &count.to_string()]));
+    }
+    let mut total_tags = vec![
         custom_tag("d", &[target]),
         custom_tag("a", &[target]),
         custom_tag("p", &[author]),
         custom_tag("total", &[&total.to_string()]),
     ];
+    for (name, count) in &total_sources {
+        total_tags.push(custom_tag("src", &[name, &count.to_string()]));
+    }
 
     for tags in [daily_tags, total_tags] {
         let created_at = unix_time().max(*last_stats_at + 1);
@@ -159,6 +247,7 @@ pub async fn count_visit(
 pub async fn handle_request(
     query: Option<&str>,
     ip: &str,
+    source: &str,
     repo: &Arc<dyn NostrRepo>,
     settings: &Settings,
     bcast_tx: &Sender<Event>,
@@ -182,7 +271,8 @@ pub async fn handle_request(
                 &target,
                 None,
                 ip,
-                settings.visits.dedupe_seconds,
+                source,
+                &settings.visits,
             )
             .await {
                 warn!("visit counting failed: {:?}", e);
@@ -211,6 +301,7 @@ mod tests {
     const OTHER_VISITOR_SK: &str =
         "0000000000000000000000000000000000000000000000000000000000000005";
     const WINDOW: u64 = 60;
+    const MAX_SOURCES: u64 = 20;
     const DAY_START: u64 = 1_700_000_000 - 1_700_000_000 % DAY_SECONDS;
 
     fn pubkey(sk: &str) -> String {
@@ -244,11 +335,11 @@ mod tests {
         let t = target();
         let pk = pubkey(VISITOR_SK);
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         assert!(!repo
-            .record_visit(&t, Some(&pk), "10.0.0.2", DAY_START, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.2", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         std::fs::remove_dir_all(dir).ok();
@@ -261,11 +352,11 @@ mod tests {
         let pk = pubkey(VISITOR_SK);
         let other_pk = pubkey(OTHER_VISITOR_SK);
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         assert!(!repo
-            .record_visit(&t, Some(&other_pk), "10.0.0.1", DAY_START, WINDOW)
+            .record_visit(&t, Some(&other_pk), "10.0.0.1", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         std::fs::remove_dir_all(dir).ok();
@@ -279,15 +370,15 @@ mod tests {
         let other_pk = pubkey(OTHER_VISITOR_SK);
         let next_hour = DAY_START + HOUR_SECONDS;
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         assert!(repo
-            .record_visit(&t, Some(&other_pk), "10.0.0.2", DAY_START, WINDOW)
+            .record_visit(&t, Some(&other_pk), "10.0.0.2", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", next_hour, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", next_hour, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         let (hourly, total) = repo.visit_stats(&t, DAY_START).await.unwrap();
@@ -302,15 +393,15 @@ mod tests {
         let t = target();
         let pk = pubkey(VISITOR_SK);
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         assert!(!repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START + WINDOW - 1, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START + WINDOW - 1, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         assert!(repo
-            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START + WINDOW, WINDOW)
+            .record_visit(&t, Some(&pk), "10.0.0.1", DAY_START + WINDOW, WINDOW, "web", MAX_SOURCES)
             .await
             .unwrap());
         let (hourly, total) = repo.visit_stats(&t, DAY_START).await.unwrap();
@@ -327,7 +418,7 @@ mod tests {
         let t = target();
         let author = pubkey(AUTHOR_SK);
         assert!(
-            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&author), "10.0.0.1", WINDOW)
+            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&author), "10.0.0.1", "web", &visits_settings().visits)
                 .await
                 .unwrap()
         );
@@ -344,7 +435,7 @@ mod tests {
         let t = target();
         let pk = pubkey(VISITOR_SK);
         assert!(
-            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", WINDOW)
+            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", "web", &visits_settings().visits)
                 .await
                 .unwrap()
         );
@@ -363,7 +454,7 @@ mod tests {
         assert_eq!(daily.tag_values_by_name("hour").len(), 1);
 
         assert!(
-            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", WINDOW)
+            !count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", "web", &visits_settings().visits)
                 .await
                 .unwrap()
         );
@@ -380,12 +471,12 @@ mod tests {
         let pk = pubkey(VISITOR_SK);
         let other_pk = pubkey(OTHER_VISITOR_SK);
         assert!(
-            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", WINDOW)
+            count_visit(&repo, &keys, &bcast_tx, &t, Some(&pk), "10.0.0.1", "web", &visits_settings().visits)
                 .await
                 .unwrap()
         );
         assert!(
-            count_visit(&repo, &keys, &bcast_tx, &t, Some(&other_pk), "10.0.0.2", WINDOW)
+            count_visit(&repo, &keys, &bcast_tx, &t, Some(&other_pk), "10.0.0.2", "web", &visits_settings().visits)
                 .await
                 .unwrap()
         );
@@ -422,7 +513,7 @@ mod tests {
 
         let encoded = format!("a={}", t.replace(':', "%3A"));
         let response =
-            handle_request(Some(&encoded), "10.0.0.1", &repo, &settings, &bcast_tx).await;
+            handle_request(Some(&encoded), "10.0.0.1", "web", &repo, &settings, &bcast_tx).await;
         assert_eq!(response.headers()["content-type"], "image/png");
         assert_eq!(response.headers()["cache-control"], "no-store");
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
@@ -432,7 +523,7 @@ mod tests {
         );
         assert_eq!(total().await, 1);
 
-        handle_request(Some(&encoded), "10.0.0.1", &repo, &settings, &bcast_tx).await;
+        handle_request(Some(&encoded), "10.0.0.1", "web", &repo, &settings, &bcast_tx).await;
         assert_eq!(total().await, 1);
 
         for query in [
@@ -441,11 +532,139 @@ mod tests {
             Some("b=1"),
             None,
         ] {
-            let response = handle_request(query, "10.0.0.9", &repo, &settings, &bcast_tx).await;
+            let response = handle_request(query, "10.0.0.9", "web", &repo, &settings, &bcast_tx).await;
             assert_eq!(response.status(), 200);
             assert_eq!(response.headers()["content-type"], "image/png");
         }
         assert_eq!(total().await, 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn normalize_source_keeps_lowercase_safe_characters_up_to_32() {
+        assert_eq!(normalize_source("Primal.NET"), "primal.net");
+        assert_eq!(normalize_source("My App_1!"), "myapp1");
+        assert_eq!(normalize_source("___"), "unknown");
+        assert_eq!(normalize_source(&"a".repeat(40)).len(), 32);
+    }
+
+    #[test]
+    fn event_source_prefers_origin_host_then_client_tag_then_user_agent() {
+        assert_eq!(
+            event_source(Some("https://Snort.social"), Some("x"), Some("okhttp/5")),
+            "snort.social"
+        );
+        assert_eq!(
+            event_source(Some("http://localhost:3000"), Some("Amethyst"), None),
+            "amethyst"
+        );
+        assert_eq!(
+            event_source(Some("http://203.0.113.9"), None, Some("okhttp/5.5.1")),
+            "android"
+        );
+        assert_eq!(event_source(None, Some(""), Some("Go-http-client/1.1")), "go");
+        assert_eq!(event_source(None, None, Some("Googlebot/2.1")), "bot");
+        assert_eq!(event_source(None, None, Some("Mozilla/5.0 (X11)")), "browser");
+        assert_eq!(event_source(None, None, Some("undici")), "node");
+        assert_eq!(event_source(None, None, None), "unknown");
+    }
+
+    #[test]
+    fn event_source_never_returns_a_reserved_name_from_a_client() {
+        assert_eq!(event_source(None, Some("web"), None), "unknown");
+        assert_eq!(event_source(Some("https://other"), None, None), "unknown");
+    }
+
+    #[tokio::test]
+    async fn sources_over_the_limit_are_counted_as_other_and_reserved_ones_are_exempt() {
+        let (repo, dir) = test_repo().await;
+        let t = target();
+        let ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"];
+        for (ip, source) in ips.iter().zip(["a", "b", "c", "web", "a"]) {
+            assert!(repo
+                .record_visit(&t, None, ip, DAY_START, WINDOW, source, 2)
+                .await
+                .unwrap());
+        }
+        let (day, total) = repo.visit_sources(&t, DAY_START).await.unwrap();
+        assert_eq!(
+            day,
+            vec![
+                ("a".to_owned(), 2),
+                ("b".to_owned(), 1),
+                ("other".to_owned(), 1),
+                ("web".to_owned(), 1),
+            ]
+        );
+        assert_eq!(total, day);
+        assert_eq!(repo.visit_stats(&t, DAY_START).await.unwrap().1, 5);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stats_events_carry_visits_per_source() {
+        let (repo, dir) = test_repo().await;
+        let (bcast_tx, mut bcast_rx) = broadcast::channel(8);
+        let keys = Keys::from_sk_str(RELAY_SK).unwrap();
+        let t = target();
+        let config = visits_settings().visits;
+        for (ip, source) in [("10.0.0.1", "web"), ("10.0.0.2", "web"), ("10.0.0.3", "android")] {
+            count_visit(&repo, &keys, &bcast_tx, &t, None, ip, source, &config)
+                .await
+                .unwrap();
+        }
+        let mut last = None;
+        while let Ok(event) = bcast_rx.try_recv() {
+            last = Some(event);
+        }
+        let total = last.unwrap();
+        assert_eq!(total.tag_values_by_name("total"), vec!["3".to_owned()]);
+        let sources: Vec<_> = total
+            .tags
+            .iter()
+            .filter(|tag| tag[0] == "src")
+            .map(|tag| (tag[1].clone(), tag[2].clone()))
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                ("web".to_owned(), "2".to_owned()),
+                ("android".to_owned(), "1".to_owned())
+            ]
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_old_visits_as_unknown_source() {
+        let dir = std::env::temp_dir().join(format!("nostr-rs-relay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::default();
+        settings.database.data_directory = dir.to_str().unwrap().to_owned();
+        let t = target();
+        {
+            let repo = SqliteRepo::new(&settings, create_metrics().1);
+            repo.migrate_up().await.unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.join("nostr.db")).unwrap();
+            conn.execute_batch(
+                "DROP TABLE visit_hourly;
+                 CREATE TABLE visit_hourly (target TEXT NOT NULL, hour INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (target, hour));
+                 PRAGMA user_version = 19;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO visit_hourly (target, hour, count) VALUES (?1, ?2, 7);",
+                rusqlite::params![t, DAY_START],
+            )
+            .unwrap();
+        }
+        let repo = SqliteRepo::new(&settings, create_metrics().1);
+        repo.migrate_up().await.unwrap();
+        let (day, total) = repo.visit_sources(&t, DAY_START).await.unwrap();
+        assert_eq!(day, vec![("unknown".to_owned(), 7)]);
+        assert_eq!(total, day);
         std::fs::remove_dir_all(dir).ok();
     }
 }

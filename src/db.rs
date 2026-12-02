@@ -361,6 +361,16 @@ pub async fn db_writer(
         let nip05_address: Option<crate::nip05::Nip05Name> =
             validation.and_then(|x| x.ok().map(|y| y.name));
 
+        let visit_source = if event.kind == visit::VISIT_KIND {
+            visit::event_source(
+                subm_event.origin.as_deref(),
+                event.tag_values_by_name("client").first().map(String::as_str),
+                subm_event.user_agent.as_deref(),
+            )
+        } else {
+            String::new()
+        };
+
         // GRPC check
         if let Some(ref mut c) = grpc_client {
             trace!("checking if grpc permits");
@@ -422,7 +432,8 @@ pub async fn db_writer(
                         &target,
                         Some(&event.pubkey),
                         &subm_event.source_ip,
-                        settings.visits.dedupe_seconds,
+                        &visit_source,
+                        &settings.visits,
                     )
                     .await
                     {

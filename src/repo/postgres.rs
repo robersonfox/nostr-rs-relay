@@ -691,7 +691,19 @@ ON CONFLICT (id) DO NOTHING"#,
         _ip: &str,
         _now: u64,
         _window_seconds: u64,
+        _source: &str,
+        _max_sources: u64,
     ) -> Result<bool> {
+        Err(error::Error::CustomError(
+            "visit counter is not supported on postgres".to_owned(),
+        ))
+    }
+
+    async fn visit_sources(
+        &self,
+        _target: &str,
+        _day_start: u64,
+    ) -> Result<(Vec<(String, u64)>, Vec<(String, u64)>)> {
         Err(error::Error::CustomError(
             "visit counter is not supported on postgres".to_owned(),
         ))

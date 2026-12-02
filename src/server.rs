@@ -266,10 +266,16 @@ async fn handle_web_request(
         }
         ("/visit", false) if settings.visits.enabled => {
             let ip = visit_ip(&settings, request.headers(), &remote_addr);
-            Ok(
-                visit::handle_request(request.uri().query(), &ip, &repo, &settings, &broadcast)
-                    .await,
+            let source = visit_source(&settings, request.headers());
+            Ok(visit::handle_request(
+                request.uri().query(),
+                &ip,
+                &source,
+                &repo,
+                &settings,
+                &broadcast,
             )
+            .await)
         }
         // Endpoint for relays terms
         ("/terms", false) => Ok(Response::builder()
@@ -681,20 +687,34 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn visit_ip(settings: &Settings, headers: &HeaderMap, remote_addr: &SocketAddr) -> String {
-    let forwarded = settings
+fn forward_token_valid(settings: &Settings, headers: &HeaderMap) -> bool {
+    settings
         .visits
         .forward_token
         .as_ref()
         .filter(|token| !token.is_empty())
         .and_then(|token| {
             let sent = get_header_string("x-visit-token", headers)?;
-            if constant_time_eq(token.as_bytes(), sent.as_bytes()) {
-                get_header_string("x-visit-ip", headers)
-            } else {
-                None
-            }
-        });
+            Some(constant_time_eq(token.as_bytes(), sent.as_bytes()))
+        })
+        .unwrap_or(false)
+}
+
+fn visit_source(settings: &Settings, headers: &HeaderMap) -> String {
+    if forward_token_valid(settings, headers) {
+        get_header_string("x-visit-source", headers)
+            .map_or_else(|| "unknown".to_owned(), |raw| visit::normalize_source(&raw))
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+fn visit_ip(settings: &Settings, headers: &HeaderMap, remote_addr: &SocketAddr) -> String {
+    let forwarded = if forward_token_valid(settings, headers) {
+        get_header_string("x-visit-ip", headers)
+    } else {
+        None
+    };
     forwarded
         .or_else(|| {
             settings
@@ -1689,6 +1709,21 @@ mod tests {
 
     fn remote_addr() -> SocketAddr {
         "127.0.0.1:9".parse().unwrap()
+    }
+
+    #[test]
+    fn visit_source_is_read_only_with_a_valid_token() {
+        let mut headers = forwarding_headers(Some("tok"), Some("203.0.113.9"));
+        headers.insert("x-visit-source", "Web".parse().unwrap());
+        assert_eq!(visit_source(&forwarding_settings(Some("tok")), &headers), "web");
+        assert_eq!(visit_source(&forwarding_settings(Some("other")), &headers), "unknown");
+        assert_eq!(visit_source(&forwarding_settings(None), &headers), "unknown");
+    }
+
+    #[test]
+    fn visit_source_is_unknown_when_the_header_is_missing() {
+        let headers = forwarding_headers(Some("tok"), Some("203.0.113.9"));
+        assert_eq!(visit_source(&forwarding_settings(Some("tok")), &headers), "unknown");
     }
 
     #[test]

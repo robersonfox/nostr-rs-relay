@@ -247,6 +247,7 @@ impl SqliteRepo {
     }
 
     /// Register a visit, returning whether it was counted.
+    #[allow(clippy::too_many_arguments)]
     pub fn persist_visit(
         conn: &mut PooledConnection,
         target: &str,
@@ -254,6 +255,8 @@ impl SqliteRepo {
         ip: &str,
         now: u64,
         window_seconds: u64,
+        source: &str,
+        max_sources: u64,
     ) -> Result<bool> {
         let tx = conn.transaction()?;
         tx.execute(
@@ -281,9 +284,34 @@ impl SqliteRepo {
                 )?;
             }
             let hour = now - now % 3600;
+            let reserved = crate::visit::RESERVED_SOURCES;
+            let source = if reserved.contains(&source) {
+                source
+            } else {
+                let known: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM visit_hourly WHERE target = ?1 AND source = ?2);",
+                    params![target, source],
+                    |row| row.get(0),
+                )?;
+                let reserved_list = reserved
+                    .iter()
+                    .map(|name| format!("'{name}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let distinct: u64 = tx.query_row(
+                    &format!("SELECT COUNT(DISTINCT source) FROM visit_hourly WHERE target = ?1 AND source NOT IN ({reserved_list});"),
+                    params![target],
+                    |row| row.get(0),
+                )?;
+                if known || distinct < max_sources {
+                    source
+                } else {
+                    "other"
+                }
+            };
             tx.execute(
-                "INSERT INTO visit_hourly (target, hour, count) VALUES (?1, ?2, 1) ON CONFLICT(target, hour) DO UPDATE SET count = count + 1;",
-                params![target, hour],
+                "INSERT INTO visit_hourly (target, hour, source, count) VALUES (?1, ?2, ?3, 1) ON CONFLICT(target, hour, source) DO UPDATE SET count = count + 1;",
+                params![target, hour, source],
             )?;
         }
         tx.commit()?;
@@ -935,15 +963,57 @@ impl NostrRepo for SqliteRepo {
         ip: &str,
         now: u64,
         window_seconds: u64,
+        source: &str,
+        max_sources: u64,
     ) -> Result<bool> {
         let _write_guard = self.write_in_progress.lock().await;
         let pool = self.write_pool.clone();
         let target = target.to_owned();
         let pubkey = pubkey.map(str::to_owned);
         let ip = ip.to_owned();
+        let source = source.to_owned();
         task::spawn_blocking(move || {
             let mut conn = pool.get()?;
-            SqliteRepo::persist_visit(&mut conn, &target, pubkey.as_deref(), &ip, now, window_seconds)
+            SqliteRepo::persist_visit(
+                &mut conn,
+                &target,
+                pubkey.as_deref(),
+                &ip,
+                now,
+                window_seconds,
+                &source,
+                max_sources,
+            )
+        })
+        .await?
+    }
+
+    async fn visit_sources(
+        &self,
+        target: &str,
+        day_start: u64,
+    ) -> Result<(Vec<(String, u64)>, Vec<(String, u64)>)> {
+        let pool = self.read_pool.clone();
+        let target = target.to_owned();
+        task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            let mut day_stmt = conn.prepare(
+                "SELECT source, SUM(count) AS visits FROM visit_hourly WHERE target = ?1 AND hour >= ?2 AND hour < ?3 GROUP BY source ORDER BY visits DESC, source;",
+            )?;
+            let day = day_stmt
+                .query_map(params![target, day_start, day_start + 86400], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut total_stmt = conn.prepare(
+                "SELECT source, SUM(count) AS visits FROM visit_hourly WHERE target = ?1 GROUP BY source ORDER BY visits DESC, source;",
+            )?;
+            let total = total_stmt
+                .query_map(params![target], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((day, total))
         })
         .await?
     }
@@ -954,7 +1024,7 @@ impl NostrRepo for SqliteRepo {
         task::spawn_blocking(move || {
             let conn = pool.get()?;
             let mut stmt = conn.prepare(
-                "SELECT hour, count FROM visit_hourly WHERE target = ?1 AND hour >= ?2 AND hour < ?3 ORDER BY hour;",
+                "SELECT hour, SUM(count) FROM visit_hourly WHERE target = ?1 AND hour >= ?2 AND hour < ?3 GROUP BY hour ORDER BY hour;",
             )?;
             let hourly = stmt
                 .query_map(params![target, day_start, day_start + 86400], |row| {

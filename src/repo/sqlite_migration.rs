@@ -23,7 +23,7 @@ pragma mmap_size = 0; -- disable mmap (default)
 "##;
 
 /// Latest database version
-pub const DB_VERSION: usize = 19;
+pub const DB_VERSION: usize = 20;
 
 /// Schema definition
 const INIT_SQL: &str = formatcp!(
@@ -135,9 +135,11 @@ CREATE INDEX IF NOT EXISTS visit_seen_hour_index ON visit_seen(hour);
 CREATE TABLE IF NOT EXISTS visit_hourly (
 target TEXT NOT NULL,
 hour INTEGER NOT NULL,
+source TEXT NOT NULL DEFAULT 'unknown',
 count INTEGER NOT NULL,
-PRIMARY KEY (target, hour)
+PRIMARY KEY (target, hour, source)
 );
+CREATE INDEX IF NOT EXISTS visit_hourly_source_index ON visit_hourly(target, source);
 
 "##,
     DB_VERSION
@@ -261,6 +263,9 @@ pub fn upgrade_db(conn: &mut PooledConnection) -> Result<usize> {
             }
             if curr_version == 18 {
                 curr_version = mig_18_to_19(conn)?;
+            }
+            if curr_version == 19 {
+                curr_version = mig_19_to_20(conn)?;
             }
 
             if curr_version == DB_VERSION {
@@ -885,4 +890,34 @@ PRAGMA user_version = 19;
         }
     }
     Ok(19)
+}
+
+fn mig_19_to_20(conn: &mut PooledConnection) -> Result<usize> {
+    info!("database schema needs update from 19->20");
+    let upgrade_sql = r##"
+BEGIN;
+CREATE TABLE visit_hourly_new (
+target TEXT NOT NULL,
+hour INTEGER NOT NULL,
+source TEXT NOT NULL DEFAULT 'unknown',
+count INTEGER NOT NULL,
+PRIMARY KEY (target, hour, source)
+);
+INSERT INTO visit_hourly_new (target, hour, source, count) SELECT target, hour, 'unknown', count FROM visit_hourly;
+DROP TABLE visit_hourly;
+ALTER TABLE visit_hourly_new RENAME TO visit_hourly;
+CREATE INDEX visit_hourly_source_index ON visit_hourly(target, source);
+PRAGMA user_version = 20;
+COMMIT;
+"##;
+    match conn.execute_batch(upgrade_sql) {
+        Ok(()) => {
+            info!("database schema upgraded v19 -> v20");
+        }
+        Err(err) => {
+            error!("update (v19->v20) failed: {}", err);
+            panic!("database could not be upgraded");
+        }
+    }
+    Ok(20)
 }
