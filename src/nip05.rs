@@ -108,6 +108,28 @@ impl std::fmt::Display for Nip05Name {
     }
 }
 
+async fn read_limited(
+    mut body: hyper::Body,
+    limit: u64,
+    timeout: Duration,
+) -> Result<hyper::body::Bytes> {
+    tokio::time::timeout(timeout, async {
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            if buf.len() as u64 + chunk.len() as u64 > limit {
+                return Err(Error::CustomError(
+                    "response body exceeded size limit".to_owned(),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok::<hyper::body::Bytes, Error>(buf.into())
+    })
+    .await
+    .map_err(|_| Error::CustomError("timeout reading response body".to_owned()))?
+}
+
 /// Check if the specified username and address are present and match in this response body
 fn body_contains_user(username: &str, address: &str, bytes: &hyper::body::Bytes) -> Result<bool> {
     // convert the body into json
@@ -239,35 +261,30 @@ impl Verifier {
                 return Ok(UserWebVerificationStatus::Unknown);
             }
 
-            // determine content length from response
-            let response_content_length = match response.body().size_hint().upper() {
-                Some(v) => v,
-                None => {
+            if let Some(response_content_length) = response.body().size_hint().upper() {
+                if response_content_length > MAX_ALLOWED_RESPONSE_SIZE {
                     info!(
-                        "missing content length header for account {:?} at URL: {}",
+                        "content length {} exceeded limit of {} bytes for account {:?} at URL: {}",
+                        response_content_length,
+                        MAX_ALLOWED_RESPONSE_SIZE,
                         nip.to_string(),
                         url
                     );
                     return Ok(UserWebVerificationStatus::Unknown);
                 }
-            };
-
-            if response_content_length > MAX_ALLOWED_RESPONSE_SIZE {
-                info!(
-                    "content length {} exceeded limit of {} bytes for account {:?} at URL: {}",
-                    response_content_length,
-                    MAX_ALLOWED_RESPONSE_SIZE,
-                    nip.to_string(),
-                    url
-                );
-                return Ok(UserWebVerificationStatus::Unknown);
             }
 
             let (parts, body) = response.into_parts();
             // TODO: consider redirects
             if parts.status == http::StatusCode::OK {
                 // parse body, determine if the username / key / address is present
-                let body_bytes = match hyper::body::to_bytes(body).await {
+                let body_bytes = match read_limited(
+                    body,
+                    MAX_ALLOWED_RESPONSE_SIZE,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         info!(
@@ -654,5 +671,50 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    fn chunked_body(chunks: Vec<&'static str>) -> hyper::Body {
+        hyper::Body::wrap_stream(futures::stream::iter(
+            chunks
+                .into_iter()
+                .map(|c| Ok::<_, std::io::Error>(hyper::body::Bytes::from(c))),
+        ))
+    }
+
+    #[tokio::test]
+    async fn read_limited_reads_body_without_content_length() {
+        let body = chunked_body(vec!["{\"names\":", "{\"foo\":\"bar\"}}"]);
+        assert!(body.size_hint().upper().is_none());
+        let bytes = read_limited(body, 1024, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"{\"names\":{\"foo\":\"bar\"}}");
+    }
+
+    #[tokio::test]
+    async fn read_limited_rejects_body_over_limit() {
+        let body = chunked_body(vec!["0123456789", "0123456789"]);
+        assert!(read_limited(body, 15, Duration::from_secs(5))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_limited_accepts_body_at_limit() {
+        let body = chunked_body(vec!["0123456789"]);
+        let bytes = read_limited(body, 10, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn read_limited_gives_up_on_stalled_body() {
+        let body = hyper::Body::wrap_stream(futures::stream::pending::<
+            std::result::Result<hyper::body::Bytes, std::io::Error>,
+        >());
+        assert!(read_limited(body, 1024, Duration::from_millis(50))
+            .await
+            .is_err());
     }
 }

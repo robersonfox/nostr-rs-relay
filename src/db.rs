@@ -333,6 +333,15 @@ pub async fn db_writer(
                         "no verification records found for pubkey: {:?}",
                         event.get_author_prefix()
                     );
+                    if event.get_nip05_addr().map_or(false, |addr| {
+                        crate::nip05::is_domain_allowed(
+                            &addr.domain,
+                            &settings.verified_users.domain_whitelist,
+                            &settings.verified_users.domain_blacklist,
+                        )
+                    }) {
+                        metadata_tx.send(event.clone()).ok();
+                    }
                     notice_tx
                         .try_send(Notice::blocked(
                             event.id,
